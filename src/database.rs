@@ -56,7 +56,7 @@ impl Database {
             .execute("PRAGMA foreign_keys = ON;", [])
             .context("Failed to enable foreign keys")?;
 
-        let user_version: i32 = self
+        let mut user_version: i32 = self
             .conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .context("Failed to query user_version")?;
@@ -97,6 +97,28 @@ impl Database {
             tx.commit()
                 .context("Failed to commit migration transaction")?;
             tracing::info!("Database migration completed successfully");
+            user_version = 1;
+        }
+
+        if user_version < 2 {
+            tracing::info!("Running database migration (user_version = 1 -> 2)");
+            let tx = self
+                .conn
+                .transaction()
+                .context("Failed to start transaction")?;
+
+            tx.execute(
+                "ALTER TABLE sessions ADD COLUMN last_heartbeat TEXT;",
+                [],
+            )
+            .context("Failed to add last_heartbeat column to sessions")?;
+
+            tx.execute("PRAGMA user_version = 2;", [])
+                .context("Failed to set user_version to 2")?;
+
+            tx.commit()
+                .context("Failed to commit migration transaction")?;
+            tracing::info!("Database migration version 2 completed successfully");
         }
 
         Ok(())
@@ -109,7 +131,7 @@ impl Database {
 
         self.conn
             .execute(
-                "INSERT INTO sessions (started_at, created_at) VALUES (?1, ?2)",
+                "INSERT INTO sessions (started_at, created_at, last_heartbeat) VALUES (?1, ?2, ?1)",
                 params![started_str, now_str],
             )
             .context("Failed to insert session into database")?;
@@ -125,7 +147,7 @@ impl Database {
 
         self.conn
             .execute(
-                "UPDATE sessions SET ended_at = ?1 WHERE id = ?2",
+                "UPDATE sessions SET ended_at = ?1, last_heartbeat = ?1 WHERE id = ?2",
                 params![ended_str, session_id],
             )
             .context("Failed to update session end time in database")?;
@@ -334,6 +356,68 @@ impl Database {
         }
 
         Ok(total_duration)
+    }
+
+    /// Updates the session's heartbeat timestamp.
+    pub fn update_session_heartbeat(&self, session_id: i64, heartbeat: DateTime<Utc>) -> Result<()> {
+        let heartbeat_str = heartbeat.to_rfc3339();
+        self.conn
+            .execute(
+                "UPDATE sessions SET last_heartbeat = ?1 WHERE id = ?2",
+                params![heartbeat_str, session_id],
+            )
+            .context("Failed to update session heartbeat")?;
+        Ok(())
+    }
+
+    /// Gets the last activity time for a session (using last_heartbeat, or falling back to the last event or started_at).
+    pub fn get_session_last_activity(&self, session_id: i64) -> Result<DateTime<Utc>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT started_at, last_heartbeat FROM sessions WHERE id = ?1")
+            .context("Failed to prepare session activity statement")?;
+
+        let mut rows = stmt
+            .query(params![session_id])
+            .context("Failed to query session activity")?;
+
+        if let Some(row) = rows.next().context("Failed to iterate session activity row")? {
+            let started_str: String = row.get(0)?;
+            let heartbeat_str: Option<String> = row.get(1)?;
+
+            let started_at = DateTime::parse_from_rfc3339(&started_str)
+                .context("Failed to parse started_at ISO string")?
+                .with_timezone(&Utc);
+
+            if let Some(h_str) = heartbeat_str {
+                let heartbeat = DateTime::parse_from_rfc3339(&h_str)
+                    .context("Failed to parse last_heartbeat ISO string")?
+                    .with_timezone(&Utc);
+                return Ok(heartbeat);
+            }
+
+            // Fallback to the last event's created_at for this session
+            let mut event_stmt = self
+                .conn
+                .prepare("SELECT created_at FROM events WHERE session_id = ?1 ORDER BY id DESC LIMIT 1")
+                .context("Failed to prepare fallback events statement")?;
+
+            let mut event_rows = event_stmt
+                .query(params![session_id])
+                .context("Failed to query fallback events")?;
+
+            if let Some(event_row) = event_rows.next().context("Failed to iterate fallback event row")? {
+                let created_str: String = event_row.get(0)?;
+                let created_at = DateTime::parse_from_rfc3339(&created_str)
+                    .context("Failed to parse fallback event created_at ISO string")?
+                    .with_timezone(&Utc);
+                return Ok(created_at);
+            }
+
+            Ok(started_at)
+        } else {
+            anyhow::bail!("Session {} not found", session_id)
+        }
     }
 }
 

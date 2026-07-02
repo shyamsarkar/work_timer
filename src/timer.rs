@@ -26,30 +26,52 @@ impl Timer {
 
         if let Some(session) = db.get_last_session()? {
             if session.ended_at.is_none() {
-                current_session_id = Some(session.id);
-                if let Some(event_type) = db.get_last_event_type(session.id)? {
-                    match event_type.as_str() {
-                        "PAUSE" | "AUTO_PAUSE" => {
-                            state = TimerState::Paused;
-                            tracing::info!(
-                                "Recovered active session {} in PAUSED state",
-                                session.id
-                            );
-                        }
-                        _ => {
-                            state = TimerState::Running;
-                            tracing::info!(
-                                "Recovered active session {} in RUNNING state",
-                                session.id
-                            );
-                        }
-                    }
-                } else {
-                    state = TimerState::Running;
+                let last_activity = db.get_session_last_activity(session.id)?;
+                let now = Utc::now();
+
+                let local_now = chrono::Local::now();
+                let last_act_local = last_activity.with_timezone(&chrono::Local);
+                let diff_day = last_act_local.date_naive() != local_now.date_naive();
+                let gap_seconds = (now - last_activity).num_seconds();
+
+                // If gap is >= 6 hours, or is different day with >= 2 hours gap: auto-close
+                if gap_seconds >= 6 * 3600 || (diff_day && gap_seconds >= 2 * 3600) {
                     tracing::info!(
-                        "Recovered active session {} in RUNNING state (no events found)",
-                        session.id
+                        "Dangling session {} found from different day or large gap (gap: {}s, diff_day: {}). Auto-stopping at last activity time {:?}",
+                        session.id,
+                        gap_seconds,
+                        diff_day,
+                        last_activity
                     );
+                    db.log_event(session.id, "STOP", last_activity)?;
+                    db.end_session(session.id, last_activity)?;
+                    state = TimerState::Stopped;
+                } else {
+                    current_session_id = Some(session.id);
+                    if let Some(event_type) = db.get_last_event_type(session.id)? {
+                        match event_type.as_str() {
+                            "PAUSE" | "AUTO_PAUSE" => {
+                                state = TimerState::Paused;
+                                tracing::info!(
+                                    "Recovered active session {} in PAUSED state",
+                                    session.id
+                                );
+                            }
+                            _ => {
+                                state = TimerState::Running;
+                                tracing::info!(
+                                    "Recovered active session {} in RUNNING state",
+                                    session.id
+                                );
+                            }
+                        }
+                    } else {
+                        state = TimerState::Running;
+                        tracing::info!(
+                            "Recovered active session {} in RUNNING state (no events found)",
+                            session.id
+                        );
+                    }
                 }
             } else {
                 state = TimerState::Stopped;
@@ -150,6 +172,46 @@ impl Timer {
                 Ok(())
             }
             _ => bail!("Cannot stop timer from state: {:?}", self.state),
+        }
+    }
+
+    /// Retroactively stops the timer session at the given timestamp.
+    pub fn stop_retroactive(&mut self, db: &Database, ended_at: chrono::DateTime<chrono::Utc>) -> Result<()> {
+        match self.state {
+            TimerState::Running | TimerState::Paused => {
+                let session_id = self.current_session_id.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Internal Error: Current session ID is missing in {:?} state",
+                        self.state
+                    )
+                })?;
+                db.log_event(session_id, "STOP", ended_at)?;
+                db.end_session(session_id, ended_at)?;
+                self.current_session_id = None;
+                self.state = TimerState::Stopped;
+                tracing::info!("Timer stopped retroactively at {:?} (session {})", ended_at, session_id);
+                Ok(())
+            }
+            _ => bail!("Cannot stop timer from state: {:?}", self.state),
+        }
+    }
+
+    /// Retroactively pauses the running timer session at the given timestamp.
+    pub fn pause_retroactive(&mut self, db: &Database, is_auto: bool, paused_at: chrono::DateTime<chrono::Utc>) -> Result<()> {
+        match self.state {
+            TimerState::Running => {
+                let session_id = self.current_session_id.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Internal Error: Current session ID is missing in Running state"
+                    )
+                })?;
+                let event = if is_auto { "AUTO_PAUSE" } else { "PAUSE" };
+                db.log_event(session_id, event, paused_at)?;
+                self.state = TimerState::Paused;
+                tracing::info!("Timer paused retroactively at {:?} ({}, session {})", paused_at, event, session_id);
+                Ok(())
+            }
+            _ => bail!("Cannot pause timer from state: {:?}", self.state),
         }
     }
 }
@@ -270,6 +332,28 @@ mod tests {
             assert_eq!(timer.state(), TimerState::Stopped);
             assert!(timer.current_session_id().is_none());
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_state_recovery_dangling_gap() -> Result<()> {
+        let db = Database::in_memory()?;
+
+        // Start a session and update heartbeat to 7 hours ago
+        let session_id = db.create_session(Utc::now() - chrono::Duration::try_hours(7).unwrap())?;
+        db.log_event(session_id, "START", Utc::now() - chrono::Duration::try_hours(7).unwrap())?;
+        db.update_session_heartbeat(session_id, Utc::now() - chrono::Duration::try_hours(7).unwrap())?;
+
+        // Instantiate timer - should auto-stop the dangling session at the heartbeat time
+        let timer = Timer::new(&db)?;
+        assert_eq!(timer.state(), TimerState::Stopped);
+        assert!(timer.current_session_id().is_none());
+
+        // Check database
+        let last_session = db.get_last_session()?.unwrap();
+        assert!(last_session.ended_at.is_some());
+        assert_eq!(db.get_last_event_type(session_id)?.unwrap(), "STOP");
 
         Ok(())
     }
