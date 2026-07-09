@@ -30,6 +30,7 @@ pub struct AppState {
     idle_state: IdleState,
     peak_idle_duration: Duration,
     last_heartbeat_update: Option<DateTime<Utc>>,
+    active_resume_prompt_id: Option<u32>,
 }
 
 impl AppState {
@@ -66,6 +67,7 @@ impl AppState {
             idle_state,
             peak_idle_duration: Duration::ZERO,
             last_heartbeat_update,
+            active_resume_prompt_id: None,
         })
     }
 
@@ -177,6 +179,7 @@ impl AppState {
                             Ok(()) => {
                                 self.idle_state = IdleState::Monitoring;
                                 self.last_heartbeat_update = Some(Utc::now());
+                                self.close_active_resume_prompt();
                                 notifications::show_simple(
                                     "Timer Resumed",
                                     "The work session has resumed.",
@@ -188,6 +191,7 @@ impl AppState {
                             Ok(()) => {
                                 self.idle_state = IdleState::Stopped;
                                 self.last_heartbeat_update = None;
+                                self.close_active_resume_prompt();
                                 notifications::show_simple(
                                     "Timer Stopped",
                                     "The work session has been stopped.",
@@ -263,7 +267,7 @@ impl AppState {
                                             }
                                         });
 
-                                        notifications::show_resume_prompt(inactive_time_str, resp_tx);
+                                        self.active_resume_prompt_id = notifications::show_resume_prompt(inactive_time_str, resp_tx);
                                         gap_handled = true;
                                     }
                                 }
@@ -357,7 +361,7 @@ impl AppState {
                                 }
                             });
 
-                            notifications::show_resume_prompt(inactive_time_str, resp_tx);
+                            self.active_resume_prompt_id = notifications::show_resume_prompt(inactive_time_str, resp_tx);
                         }
                     }
                 }
@@ -393,6 +397,7 @@ impl AppState {
                 }
 
                 AppEvent::ResumePrompt(result) => {
+                    self.active_resume_prompt_id = None;
                     if self.idle_state == IdleState::ResumePrompted {
                         info!("Resume prompt result: {:?}", result);
                         match result {
@@ -418,6 +423,12 @@ impl AppState {
 
         info!("Application event loop terminated");
         Ok(())
+    }
+
+    fn close_active_resume_prompt(&mut self) {
+        if let Some(id) = self.active_resume_prompt_id.take() {
+            notifications::close_notification(id);
+        }
     }
 
     fn sync_tray_ui(&self) {

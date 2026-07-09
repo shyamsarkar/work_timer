@@ -85,22 +85,26 @@ pub fn show_idle_warning(
 }
 
 /// Shows the resume prompt notification. Blocks in a separate thread,
-/// sending the outcome to `action_tx`.
-pub fn show_resume_prompt(inactive_time_str: String, action_tx: Sender<ResumePromptResult>) {
-    thread::spawn(move || {
-        let handle = Notification::new()
-            .summary("Resume Timer?")
-            .body(&format!(
-                "Activity resumed. You were inactive for {}.\nDo you want to resume the timer?",
-                inactive_time_str
-            ))
-            .action("resume", "Resume Timer")
-            .action("remain", "Remain Paused")
-            .timeout(Timeout::Never)
-            .show();
+/// sending the outcome to `action_tx`. Returns the notification ID if successful.
+pub fn show_resume_prompt(
+    inactive_time_str: String,
+    action_tx: Sender<ResumePromptResult>,
+) -> Option<u32> {
+    let handle = Notification::new()
+        .summary("Resume Timer?")
+        .body(&format!(
+            "Activity resumed. You were inactive for {}.\nDo you want to resume the timer?",
+            inactive_time_str
+        ))
+        .action("resume", "Resume Timer")
+        .action("remain", "Remain Paused")
+        .timeout(Timeout::Never)
+        .show();
 
-        match handle {
-            Ok(h) => {
+    match handle {
+        Ok(h) => {
+            let id = h.id();
+            thread::spawn(move || {
                 let action_tx_clone = action_tx.clone();
                 let response_res = h.wait_for_response(move |response: &NotificationResponse| {
                     let result = match response {
@@ -119,11 +123,29 @@ pub fn show_resume_prompt(inactive_time_str: String, action_tx: Sender<ResumePro
                     tracing::error!("Error waiting for resume prompt response: {:?}", e);
                     let _ = action_tx.send(ResumePromptResult::RemainPaused);
                 }
-            }
-            Err(e) => {
-                tracing::error!("Failed to display resume prompt notification: {:?}", e);
-                let _ = action_tx.send(ResumePromptResult::RemainPaused);
-            }
+            });
+            Some(id)
         }
-    });
+        Err(e) => {
+            tracing::error!("Failed to display resume prompt notification: {:?}", e);
+            let _ = action_tx.send(ResumePromptResult::RemainPaused);
+            None
+        }
+    }
 }
+
+/// Closes a notification programmatically by sending a CloseNotification message via D-Bus.
+pub fn close_notification(id: u32) {
+    if let Ok(conn) = dbus::ffidisp::Connection::new_session() {
+        if let Ok(mut msg) = dbus::Message::new_method_call(
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "CloseNotification",
+        ) {
+            msg.append_items(&[id.into()]);
+            let _ = conn.send(msg);
+        }
+    }
+}
+
