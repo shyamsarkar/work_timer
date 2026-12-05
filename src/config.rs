@@ -1,7 +1,11 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::fs::{create_dir_all, read_to_string, write};
+
+#[cfg(target_os = "linux")]
 use std::env;
-use std::fs::{create_dir_all, read_to_string, remove_file, write};
+#[cfg(target_os = "linux")]
+use std::fs::remove_file;
 
 /// Structure representing the application's configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +53,7 @@ pub fn load() -> Result<Config> {
 
 /// Creates a desktop entry in `~/.local/share/applications/` so that the app appears in
 /// "All Applications". Also ensures any old autostart file is deleted.
+#[cfg(target_os = "linux")]
 pub fn handle_desktop_integration() -> Result<()> {
     // 1. Remove old autostart file if it exists
     if let Some(mut autostart_dir) =
@@ -100,5 +105,11 @@ pub fn handle_desktop_integration() -> Result<()> {
         launcher_file_path
     );
 
+    Ok(())
+}
+
+/// Desktop launcher integration is handled by the Windows installer on Windows.
+#[cfg(not(target_os = "linux"))]
+pub fn handle_desktop_integration() -> Result<()> {
     Ok(())
 }

@@ -1,23 +1,33 @@
 [package]
 name = "worktimer"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [dependencies]
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 chrono = { version = "0.4.38", features = ["serde"] }
-notify-rust = "4.11.3"
-ksni = "0.2.2"
-dbus = { version = "0.9.11", features = ["vendored"] }
-libdbus-sys = { version = "0.2.7", features = ["vendored"] }
-x11rb = { version = "0.13.1", features = ["screensaver"] }
 anyhow = "1.0.95"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
 serde = { version = "1.0.217", features = ["derive"] }
 toml = "0.8.19"
 dirs = "5.0.1"
+interprocess = "=2.4.10"
 
-[build-dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+notify-rust = "4.11.3"
+ksni = "0.2.2"
 dbus = { version = "0.9.11", features = ["vendored"] }
 libdbus-sys = { version = "0.2.7", features = ["vendored"] }
+x11rb = { version = "0.13.1", features = ["screensaver"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+tray-icon = { version = "=0.27.0", default-features = false }
+tauri-winrt-notification = "=0.7.3"

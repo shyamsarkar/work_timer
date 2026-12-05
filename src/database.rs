@@ -22,6 +22,7 @@ impl Database {
     pub fn in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("Failed to open in-memory database")?;
         let mut db = Database { conn };
+        db.setup_pragmas()?;
         db.migrate()?;
         Ok(db)
     }
@@ -42,6 +43,7 @@ impl Database {
             .with_context(|| format!("Failed to open database at {:?}", db_path))?;
 
         let mut db = Database { conn };
+        db.setup_pragmas()?;
         if let Err(e) = db.migrate() {
             tracing::error!("Database migration failed: {:?}", e);
             return Err(e);
@@ -50,12 +52,26 @@ impl Database {
         Ok(db)
     }
 
-    /// Performs the database migrations to set up the sessions and events tables.
-    fn migrate(&mut self) -> Result<()> {
+    /// Sets up SQLite PRAGMAs for concurrency and data integrity.
+    fn setup_pragmas(&self) -> Result<()> {
         self.conn
             .execute("PRAGMA foreign_keys = ON;", [])
             .context("Failed to enable foreign keys")?;
 
+        self.conn
+            .busy_timeout(std::time::Duration::from_millis(5000))
+            .context("Failed to set busy_timeout")?;
+
+        let _journal_mode: String = self
+            .conn
+            .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
+            .context("Failed to set journal_mode to WAL")?;
+
+        Ok(())
+    }
+
+    /// Performs the database migrations to set up the sessions and events tables.
+    fn migrate(&mut self) -> Result<()> {
         let mut user_version: i32 = self
             .conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
@@ -107,11 +123,8 @@ impl Database {
                 .transaction()
                 .context("Failed to start transaction")?;
 
-            tx.execute(
-                "ALTER TABLE sessions ADD COLUMN last_heartbeat TEXT;",
-                [],
-            )
-            .context("Failed to add last_heartbeat column to sessions")?;
+            tx.execute("ALTER TABLE sessions ADD COLUMN last_heartbeat TEXT;", [])
+                .context("Failed to add last_heartbeat column to sessions")?;
 
             tx.execute("PRAGMA user_version = 2;", [])
                 .context("Failed to set user_version to 2")?;
@@ -119,6 +132,40 @@ impl Database {
             tx.commit()
                 .context("Failed to commit migration transaction")?;
             tracing::info!("Database migration version 2 completed successfully");
+            user_version = 2;
+        }
+
+        if user_version < 3 {
+            tracing::info!("Running database migration (user_version = 2 -> 3)");
+            let tx = self
+                .conn
+                .transaction()
+                .context("Failed to start transaction")?;
+
+            tx.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id);",
+                [],
+            )
+            .context("Failed to create idx_events_session_id")?;
+
+            tx.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_ended_at ON sessions(ended_at);",
+                [],
+            )
+            .context("Failed to create idx_sessions_ended_at")?;
+
+            tx.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at);",
+                [],
+            )
+            .context("Failed to create idx_events_created_at")?;
+
+            tx.execute("PRAGMA user_version = 3;", [])
+                .context("Failed to set user_version to 3")?;
+
+            tx.commit()
+                .context("Failed to commit migration version 3")?;
+            tracing::info!("Database migration version 3 completed successfully");
         }
 
         Ok(())
@@ -359,7 +406,11 @@ impl Database {
     }
 
     /// Updates the session's heartbeat timestamp.
-    pub fn update_session_heartbeat(&self, session_id: i64, heartbeat: DateTime<Utc>) -> Result<()> {
+    pub fn update_session_heartbeat(
+        &self,
+        session_id: i64,
+        heartbeat: DateTime<Utc>,
+    ) -> Result<()> {
         let heartbeat_str = heartbeat.to_rfc3339();
         self.conn
             .execute(
@@ -381,7 +432,10 @@ impl Database {
             .query(params![session_id])
             .context("Failed to query session activity")?;
 
-        if let Some(row) = rows.next().context("Failed to iterate session activity row")? {
+        if let Some(row) = rows
+            .next()
+            .context("Failed to iterate session activity row")?
+        {
             let started_str: String = row.get(0)?;
             let heartbeat_str: Option<String> = row.get(1)?;
 
@@ -399,14 +453,19 @@ impl Database {
             // Fallback to the last event's created_at for this session
             let mut event_stmt = self
                 .conn
-                .prepare("SELECT created_at FROM events WHERE session_id = ?1 ORDER BY id DESC LIMIT 1")
+                .prepare(
+                    "SELECT created_at FROM events WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+                )
                 .context("Failed to prepare fallback events statement")?;
 
             let mut event_rows = event_stmt
                 .query(params![session_id])
                 .context("Failed to query fallback events")?;
 
-            if let Some(event_row) = event_rows.next().context("Failed to iterate fallback event row")? {
+            if let Some(event_row) = event_rows
+                .next()
+                .context("Failed to iterate fallback event row")?
+            {
                 let created_str: String = event_row.get(0)?;
                 let created_at = DateTime::parse_from_rfc3339(&created_str)
                     .context("Failed to parse fallback event created_at ISO string")?
@@ -573,6 +632,41 @@ mod tests {
 
         let diff = elapsed_after_start.abs_diff(expected_min);
         assert!(diff < Duration::from_secs(2));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_database_pragmas_and_migration_v3() -> Result<()> {
+        let db = Database::in_memory()?;
+
+        // Verify user_version is 3
+        let version: i32 = db
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        assert_eq!(version, 3);
+
+        // Verify foreign_keys is ON
+        let fk: i32 = db
+            .conn
+            .query_row("PRAGMA foreign_keys;", [], |row| row.get(0))?;
+        assert_eq!(fk, 1);
+
+        // Verify busy_timeout is set
+        let timeout: i32 = db
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |row| row.get(0))?;
+        assert_eq!(timeout, 5000);
+
+        // Verify indexes exist by querying sqlite_master
+        let count: i64 = db.conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN (
+                'idx_events_session_id', 'idx_sessions_ended_at', 'idx_events_created_at'
+            )",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 3);
 
         Ok(())
     }

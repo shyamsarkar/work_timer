@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  WiX v3 installer for WorkTimer.
+
+  Build the binary first:
+    cargo build --release --target x86_64-pc-windows-msvc
+
+  Then build the MSI (requires the WiX toolset, e.g. `dotnet tool install --global wix`
+  or the WiX 3 build tools):
+    candle installer/main.wxs
+    light installer/main.wixobj -out installer/WorkTimer.msi
+
+  The Start Menu/Desktop shortcuts and the AppUserModelID registration give Windows
+  toast notifications a stable identity ("WorkTimer"), matching APP_ID in
+  src/notifications.rs.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="WorkTimer"
+           Language="1033"
+           Version="0.1.1"
+           Manufacturer="WorkTimer"
+           UpgradeCode="7B3E9C1A-2F4D-4E8B-9A6C-1D2E3F4A5B6C">
+    <Package InstallerVersion="200"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Description="Lightweight work timer with idle detection"
+             Comments="WorkTimer installer" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of WorkTimer is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="WorkTimer" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="WorkTimer" />
+      </Directory>
+      <Directory Id="DesktopFolder" />
+    </Directory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="WorkTimerExe" Guid="*" KeyPath="yes">
+        <File Id="WorkTimerExe"
+              Name="worktimer.exe"
+              Source="..\target\x86_64-pc-windows-msvc\release\worktimer.exe" />
+        <Shortcut Id="StartMenuShortcut"
+                  Directory="ApplicationProgramsFolder"
+                  Name="WorkTimer"
+                  Description="Lightweight work timer"
+                  Target="[INSTALLFOLDER]worktimer.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <Shortcut Id="DesktopShortcut"
+                  Directory="DesktopFolder"
+                  Name="WorkTimer"
+                  Description="Lightweight work timer"
+                  Target="[INSTALLFOLDER]worktimer.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+      </Component>
+
+      <Component Id="AppUserModelId" Guid="*" Directory="INSTALLFOLDER">
+        <RegistryValue Root="HKLM"
+                       Key="SOFTWARE\Classes\AppUserModelId\WorkTimer"
+                       Name="DisplayName"
+                       Type="string"
+                       Value="WorkTimer" />
+        <RegistryValue Root="HKLM"
+                       Key="SOFTWARE\Classes\AppUserModelId\WorkTimer"
+                       Name="IconUri"
+                       Type="string"
+                       Value="[INSTALLFOLDER]worktimer.exe" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="ProductFeature"
+             Title="WorkTimer"
+             Level="1"
+             ConfigurableDirectory="INSTALLFOLDER">
+      <ComponentGroupRef Id="ProductComponents" />
+    </Feature>
+  </Product>
+</Wix>

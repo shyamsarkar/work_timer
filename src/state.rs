@@ -1,9 +1,10 @@
 use crate::config::Config;
 use crate::database::Database;
-use crate::idle::{IdleMonitor, IdleState};
+use crate::idle::{IdleAction, IdleMonitor, IdleState, evaluate_idle_duration};
+use crate::ipc::{IpcCommand, IpcResponse, IpcServerHandle, process_ipc_command};
 use crate::notifications::{self, IdleWarningResult, ResumePromptResult};
 use crate::timer::{Timer, TimerState};
-use crate::tray::{TrayEvent, WorkTimerTray};
+use crate::tray::{TrayEvent, TrayHandle};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -11,12 +12,16 @@ use std::time::Duration;
 use tracing::{error, info};
 
 /// Unified application events handled by the main state machine loop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum AppEvent {
     Tray(TrayEvent),
     IdleTime(Duration),
     IdleWarning(IdleWarningResult),
     ResumePrompt(ResumePromptResult),
+    IpcCommand {
+        command: IpcCommand,
+        reply_tx: Sender<IpcResponse>,
+    },
     Tick,
 }
 
@@ -26,11 +31,16 @@ pub struct AppState {
     timer: Timer,
     event_tx: Sender<AppEvent>,
     event_rx: Receiver<AppEvent>,
-    tray_handle: Option<ksni::Handle<WorkTimerTray>>,
+    tray_handle: Option<TrayHandle>,
     idle_state: IdleState,
     peak_idle_duration: Duration,
     last_heartbeat_update: Option<DateTime<Utc>>,
     active_resume_prompt_id: Option<u32>,
+    active_idle_warning_id: Option<u32>,
+    today_elapsed_base: Duration,
+    current_run_started_at: Option<DateTime<Utc>>,
+    last_day: chrono::NaiveDate,
+    _ipc_handle: Option<IpcServerHandle>,
 }
 
 impl AppState {
@@ -52,11 +62,20 @@ impl AppState {
 
         // Initialize heartbeat tracker from database if there's an active session
         let mut last_heartbeat_update = None;
-        if let Some(session_id) = timer.current_session_id() {
-            if let Ok(last_act) = db.get_session_last_activity(session_id) {
-                last_heartbeat_update = Some(last_act);
-            }
+        if let Some(session_id) = timer.current_session_id()
+            && let Ok(last_act) = db.get_session_last_activity(session_id)
+        {
+            last_heartbeat_update = Some(last_act);
         }
+
+        let local_now = chrono::Local::now();
+        let last_day = local_now.date_naive();
+        let today_elapsed_base = db.get_today_elapsed_time().unwrap_or(Duration::ZERO);
+        let current_run_started_at = if timer.state() == TimerState::Running {
+            Some(Utc::now())
+        } else {
+            None
+        };
 
         Ok(Self {
             db,
@@ -68,6 +87,11 @@ impl AppState {
             peak_idle_duration: Duration::ZERO,
             last_heartbeat_update,
             active_resume_prompt_id: None,
+            active_idle_warning_id: None,
+            today_elapsed_base,
+            current_run_started_at,
+            last_day,
+            _ipc_handle: None,
         })
     }
 
@@ -77,11 +101,43 @@ impl AppState {
         self.event_tx.clone()
     }
 
+    /// Calculates today's active work time dynamically from cached base and continuous running time.
+    fn get_current_today_elapsed(&self, now: DateTime<Utc>) -> Duration {
+        if self.timer.state() == TimerState::Running
+            && let Some(run_start) = self.current_run_started_at
+            && now > run_start
+        {
+            let run_dur = (now - run_start).to_std().unwrap_or(Duration::ZERO);
+            return self.today_elapsed_base + run_dur;
+        }
+        self.today_elapsed_base
+    }
+
+    /// Re-syncs the today_elapsed_base against the SQLite database.
+    fn refresh_today_elapsed_base(&mut self) {
+        self.today_elapsed_base = self.db.get_today_elapsed_time().unwrap_or(Duration::ZERO);
+        if self.timer.state() == TimerState::Running {
+            self.current_run_started_at = Some(Utc::now());
+        } else {
+            self.current_run_started_at = None;
+        }
+    }
+
     /// Starts the main event loop, initializing the tray interface and blocking until shutdown.
     pub fn run(&mut self, config: Config) -> Result<()> {
         info!("Starting main application event loop");
 
-        // 1. Set up the system tray event channel
+        // 1. Set up the IPC server for CLI communication
+        match crate::ipc::start_server(self.event_tx.clone()) {
+            Ok(handle) => {
+                self._ipc_handle = Some(handle);
+            }
+            Err(e) => {
+                error!("Failed to start IPC server: {:?}", e);
+            }
+        }
+
+        // 2. Set up the system tray event channel
         let (tray_tx, tray_rx) = channel();
         let app_tx = self.event_tx.clone();
 
@@ -96,8 +152,7 @@ impl AppState {
         });
 
         // Initialize and start the system tray
-        let tray = WorkTimerTray::new(self.timer.state(), tray_tx);
-        let tray_handle = tray.run();
+        let tray_handle = crate::tray::spawn(self.timer.state(), tray_tx);
         self.tray_handle = Some(tray_handle);
         self.sync_tray_ui();
 
@@ -112,7 +167,7 @@ impl AppState {
             }
         });
 
-        // 2. Set up X11 IdleMonitor if display environment is present
+        // 3. Set up X11 IdleMonitor if display environment is present
         let mut has_idle_monitor = false;
         let monitor = match IdleMonitor::new() {
             Ok(m) => {
@@ -157,6 +212,7 @@ impl AppState {
                             Ok(()) => {
                                 self.idle_state = IdleState::Monitoring;
                                 self.last_heartbeat_update = Some(Utc::now());
+                                self.refresh_today_elapsed_base();
                                 notifications::show_simple(
                                     "Timer Started",
                                     "The work session has started.",
@@ -168,6 +224,8 @@ impl AppState {
                             Ok(()) => {
                                 self.idle_state = IdleState::ManualPaused;
                                 self.last_heartbeat_update = Some(Utc::now());
+                                self.close_active_idle_warning();
+                                self.refresh_today_elapsed_base();
                                 notifications::show_simple(
                                     "Timer Paused",
                                     "The work session has been paused.",
@@ -180,6 +238,7 @@ impl AppState {
                                 self.idle_state = IdleState::Monitoring;
                                 self.last_heartbeat_update = Some(Utc::now());
                                 self.close_active_resume_prompt();
+                                self.refresh_today_elapsed_base();
                                 notifications::show_simple(
                                     "Timer Resumed",
                                     "The work session has resumed.",
@@ -191,7 +250,9 @@ impl AppState {
                             Ok(()) => {
                                 self.idle_state = IdleState::Stopped;
                                 self.last_heartbeat_update = None;
+                                self.close_active_idle_warning();
                                 self.close_active_resume_prompt();
+                                self.refresh_today_elapsed_base();
                                 notifications::show_simple(
                                     "Timer Stopped",
                                     "The work session has been stopped.",
@@ -218,27 +279,98 @@ impl AppState {
                     self.sync_tray_ui();
                 }
 
+                AppEvent::IpcCommand { command, reply_tx } => {
+                    info!("Received IPC command: {:?}", command);
+                    let current_elapsed = self.get_current_today_elapsed(Utc::now());
+                    let resp =
+                        process_ipc_command(&mut self.timer, &self.db, command, current_elapsed);
+
+                    if resp.success {
+                        match command {
+                            IpcCommand::Start | IpcCommand::Resume => {
+                                self.idle_state = IdleState::Monitoring;
+                                self.last_heartbeat_update = Some(Utc::now());
+                                self.close_active_resume_prompt();
+                                self.refresh_today_elapsed_base();
+                                let msg = if command == IpcCommand::Start {
+                                    "The work session has started."
+                                } else {
+                                    "The work session has resumed."
+                                };
+                                notifications::show_simple("Timer Active", msg);
+                            }
+                            IpcCommand::Pause | IpcCommand::AutoPause => {
+                                self.idle_state = if command == IpcCommand::AutoPause {
+                                    IdleState::AutoPaused
+                                } else {
+                                    IdleState::ManualPaused
+                                };
+                                self.last_heartbeat_update = Some(Utc::now());
+                                self.close_active_idle_warning();
+                                self.refresh_today_elapsed_base();
+                                notifications::show_simple(
+                                    "Timer Paused",
+                                    "The work session has been paused.",
+                                );
+                            }
+                            IpcCommand::Stop => {
+                                self.idle_state = IdleState::Stopped;
+                                self.last_heartbeat_update = None;
+                                self.close_active_idle_warning();
+                                self.close_active_resume_prompt();
+                                self.refresh_today_elapsed_base();
+                                notifications::show_simple(
+                                    "Timer Stopped",
+                                    "The work session has been stopped.",
+                                );
+                            }
+                            IpcCommand::Status => {}
+                        }
+                        self.sync_tray_ui();
+                    }
+
+                    let _ = reply_tx.send(resp);
+                }
+
                 AppEvent::Tick => {
                     let now = Utc::now();
-                    
+                    let local_now = chrono::Local::now();
+                    let current_day = local_now.date_naive();
+
+                    // Midnight day rollover
+                    if current_day != self.last_day {
+                        self.last_day = current_day;
+                        self.refresh_today_elapsed_base();
+                    }
+
                     if self.timer.state() == TimerState::Running {
                         let mut gap_handled = false;
                         if let Some(last_heartbeat) = self.last_heartbeat_update {
                             let gap_seconds = (now - last_heartbeat).num_seconds();
-                            if gap_seconds >= 300 { // 5 minutes inactivity/suspension gap threshold
-                                info!("Gap of {} seconds detected while timer is running.", gap_seconds);
-                                
-                                let local_now = chrono::Local::now();
+                            if gap_seconds >= 300 {
+                                // 5 minutes inactivity/suspension gap threshold
+                                info!(
+                                    "Gap of {} seconds detected while timer is running.",
+                                    gap_seconds
+                                );
+
                                 let last_act_local = last_heartbeat.with_timezone(&chrono::Local);
-                                let diff_day = last_act_local.date_naive() != local_now.date_naive();
-                                
+                                let diff_day =
+                                    last_act_local.date_naive() != local_now.date_naive();
+
                                 if diff_day && gap_seconds >= 6 * 3600 {
-                                    info!("Overnight/large gap detected. Auto-stopping session retroactively at last heartbeat {:?}", last_heartbeat);
-                                    if let Err(e) = self.timer.stop_retroactive(&self.db, last_heartbeat) {
+                                    info!(
+                                        "Overnight/large gap detected. Auto-stopping session retroactively at last heartbeat {:?}",
+                                        last_heartbeat
+                                    );
+                                    if let Err(e) =
+                                        self.timer.stop_retroactive(&self.db, last_heartbeat)
+                                    {
                                         error!("Failed to retroactively stop timer: {:?}", e);
                                     } else {
                                         self.idle_state = IdleState::Stopped;
                                         self.last_heartbeat_update = None;
+                                        self.refresh_today_elapsed_base();
                                         notifications::show_simple(
                                             "Timer Stopped",
                                             "The session has been stopped due to inactivity.",
@@ -247,17 +379,26 @@ impl AppState {
                                         gap_handled = true;
                                     }
                                 } else {
-                                    info!("Short/same-day gap detected. Auto-pausing session retroactively at last heartbeat {:?}", last_heartbeat);
-                                    if let Err(e) = self.timer.pause_retroactive(&self.db, true, last_heartbeat) {
+                                    info!(
+                                        "Short/same-day gap detected. Auto-pausing session retroactively at last heartbeat {:?}",
+                                        last_heartbeat
+                                    );
+                                    if let Err(e) =
+                                        self.timer.pause_retroactive(&self.db, true, last_heartbeat)
+                                    {
                                         error!("Failed to retroactively pause timer: {:?}", e);
                                     } else {
                                         self.idle_state = IdleState::ResumePrompted;
                                         self.last_heartbeat_update = Some(last_heartbeat);
+                                        self.refresh_today_elapsed_base();
                                         self.sync_tray_ui();
-                                        
-                                        let inactive_duration = (now - last_heartbeat).to_std().unwrap_or(Duration::ZERO);
-                                        let inactive_time_str = format_duration_friendly(inactive_duration);
-                                        
+
+                                        let inactive_duration = (now - last_heartbeat)
+                                            .to_std()
+                                            .unwrap_or(Duration::ZERO);
+                                        let inactive_time_str =
+                                            format_duration_friendly(inactive_duration);
+
                                         let resume_tx = self.event_tx.clone();
                                         let (resp_tx, resp_rx) = channel();
 
@@ -267,7 +408,11 @@ impl AppState {
                                             }
                                         });
 
-                                        self.active_resume_prompt_id = notifications::show_resume_prompt(inactive_time_str, resp_tx);
+                                        self.active_resume_prompt_id =
+                                            notifications::show_resume_prompt(
+                                                inactive_time_str,
+                                                resp_tx,
+                                            );
                                         gap_handled = true;
                                     }
                                 }
@@ -275,21 +420,24 @@ impl AppState {
                         }
 
                         if !gap_handled {
-                            let should_update_heartbeat = self.last_heartbeat_update
-                                .map_or(true, |last| (now - last).num_seconds() >= 60);
-                                
-                            if should_update_heartbeat {
-                                if let Some(session_id) = self.timer.current_session_id() {
-                                    if let Err(e) = self.db.update_session_heartbeat(session_id, now) {
-                                        error!("Failed to update heartbeat: {:?}", e);
-                                    } else {
-                                        self.last_heartbeat_update = Some(now);
-                                    }
+                            let should_update_heartbeat = self
+                                .last_heartbeat_update
+                                .is_none_or(|last| (now - last).num_seconds() >= 60);
+
+                            if should_update_heartbeat
+                                && let Some(session_id) = self.timer.current_session_id()
+                            {
+                                if let Err(e) = self.db.update_session_heartbeat(session_id, now) {
+                                    error!("Failed to update heartbeat: {:?}", e);
+                                } else {
+                                    self.last_heartbeat_update = Some(now);
                                 }
                             }
-                            self.sync_tray_ui();
                         }
                     }
+
+                    // Update the tray UI every tick without expensive SQLite queries
+                    self.sync_tray_ui();
                 }
 
                 AppEvent::IdleTime(duration) => {
@@ -300,73 +448,66 @@ impl AppState {
                         self.peak_idle_duration = duration;
                     }
 
-                    if timer_state == TimerState::Running
-                        && self.idle_state == IdleState::Monitoring
-                    {
+                    if timer_state == TimerState::Running || timer_state == TimerState::Paused {
                         let threshold = Duration::from_secs(config.idle_timeout_minutes * 60);
-                        if duration >= threshold {
-                            info!(
-                                "User idle duration ({:?}) exceeded threshold ({:?}). Sending warning.",
-                                duration, threshold
-                            );
-                            self.idle_state = IdleState::WarningSent;
+                        let (new_state, action) =
+                            evaluate_idle_duration(self.idle_state, duration, threshold);
+                        self.idle_state = new_state;
 
-                            // Show warning notification and handle response asynchronously
-                            let warn_tx = self.event_tx.clone();
-                            let (resp_tx, resp_rx) = channel();
+                        match action {
+                            IdleAction::SendWarning(threshold) => {
+                                info!(
+                                    "User idle duration ({:?}) exceeded threshold ({:?}). Sending warning.",
+                                    duration, threshold
+                                );
+                                let warn_tx = self.event_tx.clone();
+                                let (resp_tx, resp_rx) = channel();
 
-                            std::thread::spawn(move || {
-                                if let Ok(res) = resp_rx.recv() {
-                                    let _ = warn_tx.send(AppEvent::IdleWarning(res));
-                                }
-                            });
+                                std::thread::spawn(move || {
+                                    if let Ok(res) = resp_rx.recv() {
+                                        let _ = warn_tx.send(AppEvent::IdleWarning(res));
+                                    }
+                                });
 
-                            let idle_time_str = format_duration_friendly(threshold);
-                            notifications::show_idle_warning(
-                                idle_time_str,
-                                config.auto_pause_after_notification_seconds as u32,
-                                resp_tx,
-                            );
-                        }
-                    } else if timer_state == TimerState::Running
-                        && self.idle_state == IdleState::WarningSent
-                    {
-                        // If user returns while warning is visible (idle duration drops below 5s)
-                        if duration < Duration::from_secs(5) {
-                            info!(
-                                "Activity detected during warning period. Resetting to Monitoring."
-                            );
-                            self.idle_state = IdleState::Monitoring;
-                            self.peak_idle_duration = Duration::ZERO;
-                        }
-                    } else if timer_state == TimerState::Paused
-                        && self.idle_state == IdleState::AutoPaused
-                    {
-                        // User returned after auto pause
-                        if duration < Duration::from_secs(5) {
-                            info!("Activity detected after auto-pause. Prompting to resume.");
-                            self.idle_state = IdleState::ResumePrompted;
+                                let idle_time_str = format_duration_friendly(threshold);
+                                self.active_idle_warning_id = notifications::show_idle_warning(
+                                    idle_time_str,
+                                    config.auto_pause_after_notification_seconds as u32,
+                                    resp_tx,
+                                );
+                            }
+                            IdleAction::DismissWarning => {
+                                info!(
+                                    "Activity detected during warning period. Dismissing warning and resetting to Monitoring."
+                                );
+                                self.close_active_idle_warning();
+                                self.peak_idle_duration = Duration::ZERO;
+                            }
+                            IdleAction::PromptResume => {
+                                info!("Activity detected after auto-pause. Prompting to resume.");
+                                let inactive_time_str =
+                                    format_duration_friendly(self.peak_idle_duration);
+                                self.peak_idle_duration = Duration::ZERO;
 
-                            let inactive_time_str =
-                                format_duration_friendly(self.peak_idle_duration);
-                            self.peak_idle_duration = Duration::ZERO;
+                                let resume_tx = self.event_tx.clone();
+                                let (resp_tx, resp_rx) = channel();
 
-                            // Show resume prompt and handle response asynchronously
-                            let resume_tx = self.event_tx.clone();
-                            let (resp_tx, resp_rx) = channel();
+                                std::thread::spawn(move || {
+                                    if let Ok(res) = resp_rx.recv() {
+                                        let _ = resume_tx.send(AppEvent::ResumePrompt(res));
+                                    }
+                                });
 
-                            std::thread::spawn(move || {
-                                if let Ok(res) = resp_rx.recv() {
-                                    let _ = resume_tx.send(AppEvent::ResumePrompt(res));
-                                }
-                            });
-
-                            self.active_resume_prompt_id = notifications::show_resume_prompt(inactive_time_str, resp_tx);
+                                self.active_resume_prompt_id =
+                                    notifications::show_resume_prompt(inactive_time_str, resp_tx);
+                            }
+                            IdleAction::None => {}
                         }
                     }
                 }
 
                 AppEvent::IdleWarning(result) => {
+                    self.active_idle_warning_id = None;
                     if self.idle_state == IdleState::WarningSent {
                         info!("Idle warning result: {:?}", result);
                         match result {
@@ -377,6 +518,7 @@ impl AppState {
                                 if let Ok(()) = self.timer.pause(&self.db, false) {
                                     self.idle_state = IdleState::ManualPaused;
                                     self.last_heartbeat_update = Some(Utc::now());
+                                    self.refresh_today_elapsed_base();
                                     self.sync_tray_ui();
                                 }
                             }
@@ -385,6 +527,7 @@ impl AppState {
                                 if let Ok(()) = self.timer.pause(&self.db, true) {
                                     self.idle_state = IdleState::AutoPaused;
                                     self.last_heartbeat_update = Some(Utc::now());
+                                    self.refresh_today_elapsed_base();
                                     self.sync_tray_ui();
                                     notifications::show_simple(
                                         "Timer Paused Automatically",
@@ -405,6 +548,7 @@ impl AppState {
                                 if let Ok(()) = self.timer.resume(&self.db) {
                                     self.idle_state = IdleState::Monitoring;
                                     self.last_heartbeat_update = Some(Utc::now());
+                                    self.refresh_today_elapsed_base();
                                     self.sync_tray_ui();
                                     notifications::show_simple(
                                         "Timer Resumed",
@@ -425,6 +569,12 @@ impl AppState {
         Ok(())
     }
 
+    fn close_active_idle_warning(&mut self) {
+        if let Some(id) = self.active_idle_warning_id.take() {
+            notifications::close_notification(id);
+        }
+    }
+
     fn close_active_resume_prompt(&mut self) {
         if let Some(id) = self.active_resume_prompt_id.take() {
             notifications::close_notification(id);
@@ -434,10 +584,8 @@ impl AppState {
     fn sync_tray_ui(&self) {
         if let Some(ref handle) = self.tray_handle {
             let new_state = self.timer.state();
-            let elapsed = self.db.get_today_elapsed_time().unwrap_or(Duration::ZERO);
-            handle.update(move |t| {
-                t.update_state(new_state, elapsed);
-            });
+            let elapsed = self.get_current_today_elapsed(Utc::now());
+            handle.update_state(new_state, elapsed);
         }
     }
 }
