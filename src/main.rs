@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use anyhow::{Context, Result};
 use std::env;
 
@@ -15,6 +17,9 @@ fn main() -> Result<()> {
     // Parse command line arguments
     let args: Vec<String> = env::args().collect();
     if args.len() > 1 {
+        #[cfg(target_os = "windows")]
+        attach_parent_console();
+
         let command_str = args[1].as_str();
         let command = match command_str.parse::<ipc::IpcCommand>() {
             Ok(cmd) => cmd,
@@ -118,4 +123,44 @@ fn main() -> Result<()> {
         .context("Error running AppState event loop")?;
 
     Ok(())
+}
+
+/// Attaches CLI invocations to the parent terminal console when running under the
+/// Windows GUI subsystem (`windows_subsystem = "windows"`), while preserving any
+/// redirected stdout/stderr handles.
+#[cfg(target_os = "windows")]
+fn attach_parent_console() {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        SetStdHandle,
+    };
+
+    fn is_null_or_invalid(handle: HANDLE) -> bool {
+        handle.is_null() || handle == INVALID_HANDLE_VALUE
+    }
+
+    // SAFETY: Standard Win32 console attachment calls; return values are checked
+    // and any opened CONOUT$ handle is intentionally kept open for the CLI process.
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+
+        let needs_stdout = is_null_or_invalid(GetStdHandle(STD_OUTPUT_HANDLE));
+        let needs_stderr = is_null_or_invalid(GetStdHandle(STD_ERROR_HANDLE));
+
+        if (needs_stdout || needs_stderr)
+            && let Ok(conout) = std::fs::OpenOptions::new().write(true).open("CONOUT$")
+        {
+            let handle: HANDLE = conout.into_raw_handle();
+            if needs_stdout {
+                let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+            }
+            if needs_stderr {
+                let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+            }
+        }
+    }
 }
